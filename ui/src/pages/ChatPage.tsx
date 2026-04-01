@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import type { ChatMessage } from "../hooks/useWebSocket";
 import type { UseVoiceReturn } from "../hooks/useVoice";
 import { MessageList } from "../components/chat/MessageList";
@@ -8,11 +8,27 @@ import "../styles/chat.css";
 type ChatPageProps = {
   messages: ChatMessage[];
   isConnected: boolean;
-  sendMessage: (text: string) => void;
+  sendMessage: (text: string, opts?: { fastMode?: boolean }) => void;
   voice?: UseVoiceReturn;
 };
 
 export default function ChatPage({ messages, isConnected, sendMessage, voice }: ChatPageProps) {
+  const [fastMode, setFastMode] = useState(() => {
+    try {
+      return localStorage.getItem("jarvis.fastChatMode") === "true";
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("jarvis.fastChatMode", String(fastMode));
+    } catch {
+      // ignore storage failures
+    }
+  }, [fastMode]);
+
   const voiceStatus = voice
     ? voice.voiceState === "speaking" || voice.ttsAudioPlaying
       ? "JARVIS is speaking..."
@@ -75,12 +91,33 @@ export default function ChatPage({ messages, isConnected, sendMessage, voice }: 
       )}
 
       {/* Messages */}
-      <MessageList messages={messages} />
+      <MessageList
+        messages={messages}
+        onApprovalAction={(decision) => sendMessage(decision === "approve" ? "yes" : "no", { fastMode: true })}
+      />
+
+      <button
+        className={`chat-fast-toggle ${fastMode ? "chat-fast-toggle-active" : ""}`}
+        type="button"
+        role="switch"
+        aria-checked={fastMode}
+        onClick={() => setFastMode((prev) => !prev)}
+        title={fastMode ? "Fast chat mode on" : "Fast chat mode off"}
+      >
+        <span className="chat-fast-toggle-labels">
+          <span className="chat-fast-toggle-title">Fast Chat</span>
+          <span className="chat-fast-toggle-state">{fastMode ? "On" : "Off"}</span>
+        </span>
+        <span className="chat-fast-toggle-switch" aria-hidden="true">
+          <span className="chat-fast-toggle-thumb" />
+        </span>
+      </button>
 
       {/* Input */}
       <ChatInput
-        onSend={sendMessage}
+        onSend={(text) => sendMessage(text, { fastMode })}
         disabled={!isConnected}
+        fastMode={fastMode}
         voice={voice ? {
           voiceState: voice.voiceState,
           startRecording: voice.startRecording,

@@ -7,7 +7,7 @@
 
 import type { ServerWebSocket } from 'bun';
 import type { Service, ServiceStatus } from './services.ts';
-import type { AgentService } from './agent-service.ts';
+import type { AgentService, FastModeApprovalRequest } from './agent-service.ts';
 import type { CommitmentExecutor } from './commitment-executor.ts';
 import type { ChannelService } from './channel-service.ts';
 import type { Commitment } from '../vault/commitments.ts';
@@ -27,6 +27,10 @@ type VoiceSession = {
   startedAt: number;
 };
 
+type PendingFastApproval = FastModeApprovalRequest & {
+  createdAt: number;
+};
+
 export class WebSocketService implements Service {
   name = 'websocket';
   private _status: ServiceStatus = 'stopped';
@@ -41,6 +45,7 @@ export class WebSocketService implements Service {
   private ttsProvider: TTSProvider | null = null;
   private sttProvider: STTProvider | null = null;
   private voiceSessions = new Map<ServerWebSocket<unknown>, VoiceSession>();
+  private pendingFastApprovals = new Map<string, PendingFastApproval>();
   private siteBuilderService: import('../sites/service.ts').SiteBuilderService | null = null;
 
   constructor(port: number, agentService: AgentService) {
@@ -230,6 +235,26 @@ export class WebSocketService implements Service {
         action,
         task,
       },
+      timestamp: Date.now(),
+    };
+    this.wsServer.broadcast(message);
+  }
+
+  private broadcastAssistantMessage(
+    text: string,
+    opts?: {
+      requestId?: string;
+      approvalPrompt?: { kind: 'tool' | 'delegate'; label: string };
+    },
+  ): void {
+    const message: WSMessage = {
+      type: 'notification',
+      payload: {
+        source: 'assistant_message',
+        text,
+        approvalPrompt: opts?.approvalPrompt,
+      },
+      id: opts?.requestId,
       timestamp: Date.now(),
     };
     this.wsServer.broadcast(message);
@@ -511,7 +536,7 @@ export class WebSocketService implements Service {
    * Auto-creates a task for non-trivial messages so the task board tracks agent work.
    */
   private async handleChat(msg: WSMessage, ws?: ServerWebSocket<unknown>): Promise<WSMessage | void> {
-    const payload = msg.payload as { text?: string; channel?: string; projectId?: string };
+    const payload = msg.payload as { text?: string; channel?: string; projectId?: string; fast_mode?: boolean };
     const text = payload?.text;
     const projectId = payload?.projectId ?? null;
 
@@ -525,6 +550,7 @@ export class WebSocketService implements Service {
     }
 
     const channel = payload.channel ?? 'websocket';
+    const fastMode = payload.fast_mode === true;
     const requestId = msg.id ?? crypto.randomUUID();
 
     // Build site builder system prompt context (injected into system prompt, not user message)
@@ -600,6 +626,83 @@ If the user wants to create a new project, tell them to use the Site Builder pag
     try {
       const conversation = getOrCreateConversation(channel);
       addMessage(conversation.id, { role: 'user', content: text });
+
+      if (fastMode) {
+        const pending = this.pendingFastApprovals.get(channel);
+        const approvalDecision = pending ? parseFastApprovalDecision(text) : null;
+
+        if (pending && approvalDecision === 'approve') {
+          this.pendingFastApprovals.delete(channel);
+          const { stream, onComplete } = this.agentService.streamFastApprovedAction(pending, channel);
+          const fullText = await this.streamRelay.relayStream(stream, requestId);
+          addMessage(conversation.id, { role: 'assistant', content: fullText });
+          await onComplete(fullText);
+
+          if (taskCommitment) {
+            const updated = updateCommitmentStatus(taskCommitment.id, 'completed', fullText.slice(0, 200));
+            if (updated) this.broadcastTaskUpdate(updated, 'updated');
+            this.activeTaskId = null;
+          }
+          return;
+        }
+
+        if (pending && approvalDecision === 'deny') {
+          this.pendingFastApprovals.delete(channel);
+          const deniedText = pending.kind === 'delegate'
+            ? `Okay. I won't delegate this task to \`${pending.specialistName}\`.`
+            : `Okay. I won't use the \`${pending.toolName}\` tool for this request.`;
+          this.broadcastAssistantMessage(deniedText, { requestId });
+          addMessage(conversation.id, { role: 'assistant', content: deniedText });
+
+          if (taskCommitment) {
+            const updated = updateCommitmentStatus(taskCommitment.id, 'completed', deniedText);
+            if (updated) this.broadcastTaskUpdate(updated, 'updated');
+            this.activeTaskId = null;
+          }
+          return;
+        }
+
+        if (pending && approvalDecision === null) {
+          this.pendingFastApprovals.delete(channel);
+        }
+
+        const approvalRequest = this.agentService.getFastModeApprovalRequest(text);
+        if (approvalRequest) {
+          this.pendingFastApprovals.set(channel, {
+            ...approvalRequest,
+            createdAt: Date.now(),
+          });
+          this.broadcastAssistantMessage(approvalRequest.promptText, {
+            requestId,
+            approvalPrompt: {
+              kind: approvalRequest.kind,
+              label: approvalRequest.kind === 'delegate'
+                ? `Delegate to ${approvalRequest.specialistName}`
+                : `Use ${approvalRequest.toolName}`,
+            },
+          });
+          addMessage(conversation.id, { role: 'assistant', content: approvalRequest.promptText });
+
+          if (taskCommitment) {
+            const updated = updateCommitmentStatus(taskCommitment.id, 'completed', approvalRequest.promptText);
+            if (updated) this.broadcastTaskUpdate(updated, 'updated');
+            this.activeTaskId = null;
+          }
+          return;
+        }
+
+        const { stream, onComplete } = this.agentService.streamFastMessage(text, channel);
+        const fullText = await this.streamRelay.relayStream(stream, requestId);
+        addMessage(conversation.id, { role: 'assistant', content: fullText });
+        await onComplete(fullText);
+
+        if (taskCommitment) {
+          const updated = updateCommitmentStatus(taskCommitment.id, 'completed', fullText.slice(0, 200));
+          if (updated) this.broadcastTaskUpdate(updated, 'updated');
+          this.activeTaskId = null;
+        }
+        return;
+      }
 
       // Set default cwd for general tools (run_command, read_file, etc.)
       // so they operate in the project directory during site builder conversations
@@ -898,4 +1001,15 @@ If the user wants to create a new project, tell them to use the Site Builder pag
       timestamp: Date.now(),
     };
   }
+}
+
+function parseFastApprovalDecision(text: string): 'approve' | 'deny' | null {
+  const normalized = text.trim().toLowerCase();
+  if (['y', 'yes', 'allow', 'approve', 'do it', 'go ahead', 'ok', 'okay'].includes(normalized)) {
+    return 'approve';
+  }
+  if (['n', 'no', 'deny', 'cancel', 'stop', 'not now'].includes(normalized)) {
+    return 'deny';
+  }
+  return null;
 }
