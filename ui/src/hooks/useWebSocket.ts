@@ -112,6 +112,14 @@ export type SiteEvent = {
   timestamp: number;
 };
 
+export type ChatSendOptions = {
+  projectId?: string;
+  chatMode?: "off" | "fast" | "auto";
+  fastMode?: boolean;
+  llmProvider?: string;  // Override primary provider for this message
+  llmModel?: string;     // Override model for this message
+};
+
 export function useWebSocket() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isConnected, setIsConnected] = useState(false);
@@ -425,7 +433,7 @@ export function useWebSocket() {
   }, [connect]);
 
   const sendMessage = useCallback(
-    (text: string, options?: { projectId?: string }) => {
+    (text: string, options?: ChatSendOptions) => {
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
 
       const id = crypto.randomUUID();
@@ -447,7 +455,11 @@ export function useWebSocket() {
         type: "chat",
         payload: {
           text,
+          ...(options?.chatMode ? { chat_mode: options.chatMode } : {}),
+          ...(options?.fastMode ? { fast_mode: true } : {}),
           ...(options?.projectId ? { projectId: options.projectId } : {}),
+          ...(options?.llmProvider ? { llm_provider_override: options.llmProvider } : {}),
+          ...(options?.llmModel ? { llm_model_override: options.llmModel } : {}),
         },
         id,
         timestamp: Date.now(),

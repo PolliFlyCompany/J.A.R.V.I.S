@@ -14,10 +14,11 @@ type VoiceProps = {
 type Props = {
   onSend: (text: string) => void;
   disabled?: boolean;
+  chatMode?: "off" | "fast" | "auto";
   voice?: VoiceProps;
 };
 
-export function ChatInput({ onSend, disabled, voice }: Props) {
+export function ChatInput({ onSend, disabled, chatMode = "off", voice }: Props) {
   const [text, setText] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -86,6 +87,18 @@ export function ChatInput({ onSend, disabled, voice }: Props) {
     }
   };
 
+  const modeHint = chatMode === "fast"
+    ? "Fast Chat on"
+    : chatMode === "auto"
+      ? "Auto Chat on"
+      : "Standard Chat";
+
+  const modePlaceholder = chatMode === "fast"
+    ? "Fast chat mode: direct answer, no tools..."
+    : chatMode === "auto"
+      ? "Auto chat mode: assistant decides when to use tools..."
+      : "Type a message...";
+
   return (
     <div className="chat-input-area">
       <div className="chat-input-row">
@@ -96,7 +109,7 @@ export function ChatInput({ onSend, disabled, voice }: Props) {
           onChange={(e) => setText(e.target.value)}
           onKeyDown={handleKeyDown}
           onInput={handleInput}
-          placeholder="Type a message..."
+          placeholder={modePlaceholder}
           disabled={disabled}
           rows={1}
         />
@@ -124,7 +137,7 @@ export function ChatInput({ onSend, disabled, voice }: Props) {
         </button>
       </div>
       <div className="chat-hints">
-        Enter to send &middot; Shift+Enter for new line
+        {modeHint} &middot; Enter to send &middot; Shift+Enter for new line
       </div>
     </div>
   );
